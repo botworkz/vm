@@ -67,8 +67,8 @@ assets:
     filename: ui.tar
   mcp-echo:
     uri: oci://ghcr.io/botworkz/mcp/mcp-echo
-    version: 0.1.9
-    digest: sha256:aa8a4e645dc82985b115522ba20fb96994be96333e3158b411817a6db0088a0b
+    version: 0.1.10
+    digest: sha256:e7ce9c49874674adfb567cac6e6f23ac8706649f2d655b93cf52ec20c1cd3db1
     filename: mcp-echo.tar
 
 plans:
