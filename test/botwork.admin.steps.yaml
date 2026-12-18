@@ -1,7 +1,7 @@
 type: botforge/fragment
 inputs:
   port:
-    type: string
+    type: number
     required: true
 
 steps:
@@ -14,15 +14,15 @@ steps:
     . test/botwork-acceptance.sh
 
     ADMIN_URL="${BASE_URL}/api/tenants"
-    echo "ADMIN_URL=${ADMIN_URL}" >> "$BOTFORGE_ENV"
-    echo "WORK_DIR=${WORK_DIR}" >> "$BOTFORGE_ENV"
-    echo "SMOKE_BASE_URL=${SMOKE_BASE_URL}" >> "$BOTFORGE_ENV"
+    echo "ADMIN_URL=${ADMIN_URL}" >> "$BF_ENV"
+    echo "WORK_DIR=${WORK_DIR}" >> "$BF_ENV"
+    echo "SMOKE_BASE_URL=${SMOKE_BASE_URL}" >> "$BF_ENV"
 
 - name: Botwork acceptance (admin provision)
   run: |
     /usr/local/bin/botctl admin-key generate
     ADMIN_BEARER=$(/usr/local/bin/botctl admin-key get)
-    echo "ADMIN_BEARER=${ADMIN_BEARER}" >> "$BOTFORGE_ENV"
+    echo "ADMIN_BEARER=${ADMIN_BEARER}" >> "$BF_ENV"
 
 - on: host
   name: Botwork acceptance (admin checks tenants)
@@ -33,6 +33,7 @@ steps:
 
 - on: host
   name: Botwork admin (create tenant ${{ args.name }})
+  id: create_${{ args.name }}
   for:
   - name: testuser
   - name: testuser0
@@ -40,6 +41,10 @@ steps:
   run: |
     . test/botwork-acceptance.sh
     admin_create_tenant "${{ args.name }}"
+  outputs:
+    otp:
+      type: secret
+      required: true
 
 - on: host
   name: Botwork acceptance (admin checks tenants)
@@ -47,3 +52,17 @@ steps:
     . test/botwork-acceptance.sh
 
     admin_check_tenants testuser,testuser0,testuser1
+
+outputs:
+  otp_testuser:
+    type: secret
+    value: ${{ steps.create_testuser.outputs.otp }}
+    required: true
+  otp_testuser0:
+    type: secret
+    value: ${{ steps.create_testuser0.outputs.otp }}
+    required: true
+  otp_testuser1:
+    type: secret
+    value: ${{ steps.create_testuser1.outputs.otp }}
+    required: true
