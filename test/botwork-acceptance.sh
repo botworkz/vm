@@ -723,10 +723,8 @@ admin_create_tenant() {
         fail "no OTP returned for tenant ${name} (status ${status})" \
           "${ADMIN_URL}" "${status}" "${body}"
     fi
-    local varname
-    varname="TENANT_OTP_$(echo "${name}" | tr '[:lower:]-' '[:upper:]_')"
-    echo "${varname}=${otp}" >> "${BOTFORGE_ENV}"
-    log_info "Ensured tenant row ${name} exists (status ${status}); exported ${varname}"
+    echo "otp=${otp}" >> "${BF_OUT}"
+    log_info "Ensured tenant row ${name} exists (status ${status}); output its OTP"
 }
 
 

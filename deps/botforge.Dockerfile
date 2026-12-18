@@ -1,1 +1,1 @@
-FROM ghcr.io/botworkz/tools/botforge:0.7.13@sha256:098a846d03eb19d849846316aa251db510182538af7fd0545cf6742aaf13cca6
+FROM ghcr.io/botworkz/tools/botforge:0.7.16@sha256:672f312872d8d5edf6e80bce9909a43e00b08c1cdc63017bc94e49c980d245f5

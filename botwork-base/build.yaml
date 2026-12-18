@@ -143,5 +143,5 @@ steps:
     apt-get purge -y vim vim-runtime || :
 - uses: "@://shared/cleanup.steps.yaml"
   with:
-    docker-prune: "false"
+    docker-prune: false
 - uses: "@://shared/report.steps.yaml"

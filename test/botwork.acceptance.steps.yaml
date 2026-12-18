@@ -6,7 +6,7 @@ inputs:
       echo
   port:
     type: number
-    default: "80"
+    default: 80
   tenant:
     type: string
     default: testuser
@@ -16,8 +16,20 @@ inputs:
 
 steps:
 - uses: "@://test/botwork.admin.steps.yaml"
+  id: admin
   with:
     port: ${{ inputs.port }}
+
+# The admin fragment's env stays in its own scope, so take the tenant
+# OTPs from its outputs into this one for the register step.
+- on: host
+  name: Botwork acceptance (tenant OTPs)
+  run: |
+    {
+      echo "TENANT_OTP_TESTUSER=${{ steps.admin.outputs.otp_testuser }}"
+      echo "TENANT_OTP_TESTUSER0=${{ steps.admin.outputs.otp_testuser0 }}"
+      echo "TENANT_OTP_TESTUSER1=${{ steps.admin.outputs.otp_testuser1 }}"
+    } >> "$BF_ENV"
 
 
 - on: host
@@ -31,12 +43,12 @@ steps:
     WORK_DIR="$(mktemp -d /tmp/botwork-acceptance.XXXXXX)"
     install -d -m 0700 "${WORK_DIR}/keyring"
 
-    echo "WORK_DIR=${WORK_DIR}" >> "$BOTFORGE_ENV"
-    echo "PASSWORD=${PASSWORD}" >> "$BOTFORGE_ENV"
-    echo "TENANT=${{ inputs.tenant }}" >> "$BOTFORGE_ENV"
-    echo "WORKSPACE=${{ inputs.workspace }}" >> "$BOTFORGE_ENV"
-    echo "SMOKE_BASE_URL=http://127.0.0.1:${{ inputs.port }}" >> "$BOTFORGE_ENV"
-    echo "BOTWORK_LOGIN_KEYRING_DIR=${WORK_DIR}/keyring" >> "$BOTFORGE_ENV"
+    echo "WORK_DIR=${WORK_DIR}" >> "$BF_ENV"
+    echo "PASSWORD=${PASSWORD}" >> "$BF_ENV"
+    echo "TENANT=${{ inputs.tenant }}" >> "$BF_ENV"
+    echo "WORKSPACE=${{ inputs.workspace }}" >> "$BF_ENV"
+    echo "SMOKE_BASE_URL=http://127.0.0.1:${{ inputs.port }}" >> "$BF_ENV"
+    echo "BOTWORK_LOGIN_KEYRING_DIR=${WORK_DIR}/keyring" >> "$BF_ENV"
 
 - on: host
   name: Botwork acceptance (server health)
@@ -110,8 +122,8 @@ steps:
         fail "lease does not appear active after login (status output did not match active|valid|ok)" \
           "" "" "${STATUS_OUT}"
     fi
-    echo "BEARER=${BEARER}" >> "$BOTFORGE_ENV"
-    echo "BOTWORK_BEARER=${BEARER}" >> "$BOTFORGE_ENV"
+    echo "BEARER=${BEARER}" >> "$BF_ENV"
+    echo "BOTWORK_BEARER=${BEARER}" >> "$BF_ENV"
 
 - on: host
   name: Botwork acceptance (whoami)
@@ -193,9 +205,9 @@ steps:
 
     assert_tools_registered
 
-    echo "PLUGIN_KEYS=${!SESSION_BY_PLUGIN[*]}" >> "$BOTFORGE_ENV"
+    echo "PLUGIN_KEYS=${!SESSION_BY_PLUGIN[*]}" >> "$BF_ENV"
     for plugin in "${!SESSION_BY_PLUGIN[@]}"; do
-        echo "PLUGIN_SESSION_${plugin//-/_}=${SESSION_BY_PLUGIN[$plugin]}" >> "$BOTFORGE_ENV"
+        echo "PLUGIN_SESSION_${plugin//-/_}=${SESSION_BY_PLUGIN[$plugin]}" >> "$BF_ENV"
     done
 
 - on: host
@@ -210,9 +222,9 @@ steps:
       "echo smoke tool call" \
       "$(args_echo_basic "hello from Botwork acceptance")"
     echo "[phase 3] echo: ok"
-    echo "LAST_BODY=${LAST_BODY}" >> "$BOTFORGE_ENV"
-    echo "TENANT=${TENANT}" >> "$BOTFORGE_ENV"
-    echo "WORKSPACE=${WORKSPACE}" >> "$BOTFORGE_ENV"
+    echo "LAST_BODY=${LAST_BODY}" >> "$BF_ENV"
+    echo "TENANT=${TENANT}" >> "$BF_ENV"
+    echo "WORKSPACE=${WORKSPACE}" >> "$BF_ENV"
 
 - on: host
   name: Botwork acceptance (plugin structured content)
