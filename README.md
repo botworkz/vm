@@ -23,7 +23,7 @@ in, so no pre-shared key is needed at test time either.
   - HTTPS release binaries use `https://` URIs with `version` + `checksum:` sha256.
   - Container images use `oci://<registry>/<repo>@sha256:<digest>` URIs; the digest is self-verifying.
 - `shasset` (run inside the pinned `botforge` container) pulls everything natively: no host Docker daemon involvement for fetching pinned dependencies.
-- The only host-side container pin is the `botforge` image itself, in `deps/botforge.Dockerfile`. Bump it manually when a new `ghcr.io/botworkz/tools/botforge` release is out.
+- The only host-side container pin is the `botforge` image itself, in `deps/botforge.Dockerfile`. Bump it manually when a new `ghcr.io/botworkz/botforge/botforge` release is out.
 - Default dependency resolution is `registry`. `sibling` is opt-in via `BOTWORK_TOOLS_IMAGES_REF=sibling` (uses `../botwork` + EarthBuild) and/or `BOTWORKZ_MCP_IMAGES_REF=sibling` (uses `../mcp`). Sibling mode still requires host-side `docker save` to capture the earthly-built image.
 - Sibling image builds require the maintained EarthBuild fork (`EarthBuild/earthbuild`) pinned to `v0.8.17`.
 - To repin a release binary or image, hand-edit `shasset.yaml` (or `shasset add --compute <name> --uri ...` for binaries). For images, look up the new digest with `docker buildx imagetools inspect ghcr.io/...:tag` and paste it into the `oci://` URI.
