@@ -1,5 +1,5 @@
 x-botforge-base: &botforge-base
-  image: "${BOTFORGE_IMAGE:-ghcr.io/botworkz/tools/botforge}"
+  image: "${BOTFORGE_IMAGE:-ghcr.io/botworkz/botforge/botforge}"
   user: "${HOST_UID:?}:${HOST_GID:?}"
   group_add:
   - "${HOST_KVM_GID}"
