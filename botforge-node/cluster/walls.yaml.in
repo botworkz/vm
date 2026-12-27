@@ -1,0 +1,220 @@
+# What a build node may do, and what may run there. It runs code that nobody may have read, so it is
+# taken for lost: root there has the kubelet's login, and these are what that login gets. `./node walls`
+# puts the nodes of a list in.
+#
+# What a job's pod may be is not here. That comes with what makes the jobs.
+#
+# A build node takes jobs and nothing else. It is asked where a pod gets its node, at the binding, or in
+# the pod itself if that names one. Labels and taints only keep the scheduler from trying, and nobody but
+# the scheduler puts one there.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata: {name: botforge-nodes-take-jobs}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [""]
+      apiVersions: [v1]
+      operations: [CREATE]
+      resources: [pods, pods/binding, bindings]
+  variables:
+  - name: node
+    expression: >-
+      request.resource.resource == 'pods' && request.?subResource.orValue('') == '' ?
+      object.spec.?nodeName.orValue('') : object.target.name
+  - name: nodes
+    expression: "{@NODES@}"
+  - name: builds
+    expression: "variables.node.startsWith('@PREFIX@')"
+  validations:
+  - expression: "!variables.builds || request.namespace == 'builds'"
+    messageExpression: "'only jobs run on a build node: not ' + request.namespace + ' on ' + variables.node"
+  - expression: "!variables.builds || variables.node in variables.nodes"
+    messageExpression: "variables.node + ' is not one of the build nodes on the list'"
+  # Not by a pod that names its node, nor by an account that was given bindings. An admin can still pass
+  # as the scheduler.
+  - expression: "!variables.builds || request.userInfo.username == 'system:kube-scheduler'"
+    messageExpression: "'only the scheduler puts a job on a build node: not ' + request.userInfo.username"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata: {name: botforge-nodes-take-jobs}
+spec:
+  policyName: botforge-nodes-take-jobs
+  validationActions: [Deny]
+---
+# And a job goes to no other node.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata: {name: botforge-jobs-on-nodes}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchLabels: {kubernetes.io/metadata.name: builds}
+    resourceRules:
+    - apiGroups: [""]
+      apiVersions: [v1]
+      operations: [CREATE]
+      resources: [pods, pods/binding, bindings]
+  variables:
+  - name: node
+    expression: >-
+      request.resource.resource == 'pods' && request.?subResource.orValue('') == '' ?
+      object.spec.?nodeName.orValue('') : object.target.name
+  validations:
+  - expression: "variables.node == '' || variables.node.startsWith('@PREFIX@')"
+    messageExpression: "'a job runs on a build node: not on ' + variables.node"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata: {name: botforge-jobs-on-nodes}
+spec:
+  policyName: botforge-jobs-on-nodes
+  validationActions: [Deny]
+---
+# What a build node's login may write: about itself and its jobs, with the addresses that the list
+# gives it. Kubernetes' own rules for nodes (NodeRestriction) hold beside this; they
+# let a node make a pod of its own in any namespace, and say any address. Reads don't come by
+# here: which it has is Kubernetes' to say.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata: {name: botforge-nodes-write-their-own}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - apiGroups: ["*"]
+      apiVersions: ["*"]
+      operations: ["*"]
+      resources: ["*/*"]
+  matchConditions:
+  - name: a-build-node
+    expression: >-
+      request.userInfo.username.startsWith('system:node:@PREFIX@')
+  variables:
+  - name: me
+    expression: "request.userInfo.username.substring(12)"
+  - name: nodes
+    expression: "{@NODES@}"
+  - name: mine
+    expression: "variables.nodes[variables.me in variables.nodes ? variables.me : '']"
+  - name: kind
+    expression: >-
+      request.resource.group + '/' + request.resource.resource +
+      (request.?subResource.orValue('') == '' ? '' : '/' + request.subResource)
+  - name: what
+    expression: "request.operation + ' ' + variables.kind"
+  - name: ofNode
+    expression: "variables.kind in ['/nodes', '/nodes/status']"
+  - name: addresses
+    expression: "variables.ofNode ? object.?status.?addresses.orValue([]) : []"
+  - name: podStatus
+    expression: "variables.kind == '/pods/status'"
+  validations:
+  - expression: "variables.me in variables.nodes"
+    messageExpression: "variables.me + ' is not one of the build nodes on the list'"
+  # The last two are how a kubelet asks who calls it and whether they may (the API server, for
+  # logs and exec). By them a lost node can learn who may do what.
+  - expression: >-
+      variables.what in ['CREATE /nodes', 'UPDATE /nodes', 'UPDATE /nodes/status',
+        'UPDATE /pods/status', 'DELETE /pods',
+        'CREATE /events', 'UPDATE /events', 'CREATE events.k8s.io/events', 'UPDATE events.k8s.io/events',
+        'CREATE coordination.k8s.io/leases', 'UPDATE coordination.k8s.io/leases',
+        'CREATE storage.k8s.io/csinodes', 'UPDATE storage.k8s.io/csinodes',
+        'CREATE certificates.k8s.io/certificatesigningrequests',
+        'CREATE authentication.k8s.io/tokenreviews', 'CREATE authorization.k8s.io/subjectaccessreviews']
+    messageExpression: "'a build node has no business with this: ' + variables.what"
+  - expression: >-
+      !(variables.kind in ['/pods', '/pods/status']) || request.namespace == 'builds'
+    messageExpression: "variables.me + ' has no pod in ' + request.namespace"
+  - expression: >-
+      !(request.resource.resource == 'events') || request.namespace in ['builds', 'default']
+    messageExpression: "variables.me + ' has nothing to say in ' + request.namespace"
+  - expression: >-
+      !(request.resource.resource in ['leases', 'csinodes'] || variables.ofNode) ||
+      object.metadata.name == variables.me
+    messageExpression: "'a build node writes of itself alone: not of ' + object.metadata.name"
+  - expression: "request.resource.resource != 'leases' || request.namespace == 'kube-node-lease'"
+    message: "a build node has one lease, its own as a node"
+  - expression: >-
+      request.resource.resource != 'certificatesigningrequests' ||
+      object.spec.signerName == 'kubernetes.io/kube-apiserver-client-kubelet'
+    message: "a build node asks for no certificate but a kubelet's"
+  # A pod of the cluster's may be placed by any label. So it gives itself those that every kubelet
+  # does, and the others are as an admin has set them.
+  - expression: >-
+      !variables.ofNode || object.metadata.?labels.orValue({}).all(k, v,
+        k == 'kubernetes.io/hostname' ? v == variables.me :
+        k in ['kubernetes.io/arch', 'kubernetes.io/os', 'beta.kubernetes.io/arch', 'beta.kubernetes.io/os'] ||
+        (request.operation == 'UPDATE' && oldObject.metadata.?labels[?k].orValue('') == v))
+    message: "a build node has its own name as its hostname label, and gives itself no other than a kubelet's own"
+  - expression: >-
+      variables.what != 'CREATE /nodes' ||
+      object.spec.?taints.orValue([]).exists(t, t.key == 'botforge/builds' && t.effect == 'NoSchedule')
+    message: "a build node comes with its taint, botforge/builds:NoSchedule"
+  - expression: >-
+      variables.addresses.all(a, (a.type == 'InternalIP' && a.address == variables.mine[0]) ||
+        (a.type == 'Hostname' && a.address == variables.me))
+    messageExpression: "'the address of ' + variables.me + ' is ' + variables.mine[0]"
+  - expression: >-
+      !variables.ofNode || object.?status.?daemonEndpoints.?kubeletEndpoint.?Port.orValue(0) in [0, 10250]
+    message: "a build node's kubelet is at port 10250"
+  # The controller manager gives a node its range in the cluster's own. Our bridge doesn't use it.
+  - expression: >-
+      !variables.ofNode || (object.?spec.?podCIDR.orValue('') ==
+          (request.operation == 'CREATE' ? '' : oldObject.?spec.?podCIDR.orValue('')) &&
+        object.?spec.?podCIDRs.orValue([]) ==
+          (request.operation == 'CREATE' ? [] : oldObject.?spec.?podCIDRs.orValue([])))
+    message: "a build node doesn't say which range of the cluster's is its pods'"
+  - expression: >-
+      !variables.podStatus || (
+        (object.status.?podIP.orValue('') == '' || cidr(variables.mine[1]).containsIP(object.status.podIP)) &&
+        object.status.?podIPs.orValue([]).all(p, cidr(variables.mine[1]).containsIP(p.ip)) &&
+        object.status.?hostIP.orValue('') in ['', variables.mine[0]] &&
+        object.status.?hostIPs.orValue([]).all(h, h.ip == variables.mine[0]))
+    messageExpression: "'a job on ' + variables.me + ' has an address of ' + variables.mine[1]"
+  # A Service finds its pods by their labels; the owner of a job is one.
+  - expression: >-
+      !variables.podStatus || (
+        object.metadata.?labels.orValue({}) == oldObject.metadata.?labels.orValue({}) &&
+        object.metadata.?annotations.orValue({}) == oldObject.metadata.?annotations.orValue({}))
+    message: "a build node changes no label or annotation of a job"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata: {name: botforge-nodes-write-their-own}
+spec:
+  policyName: botforge-nodes-write-their-own
+  validationActions: [Deny]
+---
+# The share of the API server that the build nodes have, so that one can't keep the others from it.
+apiVersion: flowcontrol.apiserver.k8s.io/v1
+kind: PriorityLevelConfiguration
+metadata: {name: botforge-nodes}
+spec:
+  type: Limited
+  limited:
+    nominalConcurrencyShares: 5
+    lendablePercent: 0
+    borrowingLimitPercent: 0
+    # Each login's requests wait in queues of their own, so that one that floods keeps only itself waiting.
+    limitResponse:
+      type: Queue
+      queuing: {queues: 32, handSize: 4, queueLengthLimit: 50}
+---
+apiVersion: flowcontrol.apiserver.k8s.io/v1
+kind: FlowSchema
+metadata: {name: botforge-nodes}
+spec:
+  # Before Kubernetes' own for nodes, which are at 400 and 500.
+  matchingPrecedence: 100
+  priorityLevelConfiguration: {name: botforge-nodes}
+  distinguisherMethod: {type: ByUser}
+  rules:
+  - subjects: [@USERS@]
+    resourceRules:
+    - {verbs: ["*"], apiGroups: ["*"], resources: ["*"], namespaces: ["*"], clusterScope: true}
+    nonResourceRules:
+    - {verbs: ["*"], nonResourceURLs: ["*"]}

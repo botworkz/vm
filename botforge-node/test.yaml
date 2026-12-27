@@ -1,0 +1,55 @@
+type: botforge/test
+name: botforge-node
+image: "@artifact://botforge-node/botforge-node.qcow2"
+timeout: 1200
+
+files:
+- src: "@://botforge-node/test/node"
+  dest: /var/tmp/test-node
+- src: "@://botforge-node/test/walls"
+  dest: /var/tmp/test-walls
+- src: "@://botforge-node/cluster/*"
+  dest: /var/tmp/cluster/
+  mode: "0755"
+
+assert:
+  packages:
+    conntrack:
+    iptables:
+    unattended-upgrades:
+  files:
+    /etc/botforge-node/versions.env:
+    /usr/local/sbin/botforge-node:
+      mode: "0755"
+    /etc/apt/apt.conf.d/52botwork-unattended-upgrades:
+  services:
+    containerd:
+    unattended-upgrades:
+
+steps:
+- name: What is pinned is held
+  run: |
+    . /etc/botforge-node/versions.env
+    kubeadm version -o short | grep -F "$K8S_MINOR."
+    for p in containerd.io kubeadm kubelet cri-tools; do
+        [ "$(dpkg-query -W -f='${Status}' "$p")" = "hold ok installed" ]
+    done
+    crictl images | grep /pause
+- name: There is no docker, and of its packages containerd alone
+  run: |
+    [ -z "$(command -v docker dockerd)" ]
+    [ "$(dpkg-query -W -f='${db:Status-Status} ${Package}\n' 'docker*' 'containerd*' 'moby*' 2>/dev/null |
+        sed -n 's/^installed //p')" = containerd.io ]
+- name: Until it is told what to join, it does nothing, and only ssh answers
+  run: |
+    [ "$(systemctl show -p ConditionResult --value botforge-node)" = no ]
+    [ "$(systemctl is-active kubelet)" = inactive ]
+    ss -Hltnp | awk '$4 !~ /^(127\.|\[::1\])/ { print; if ($4 !~ /:22$/) n = 1 } END { exit n }'
+# The second is asked on the cluster that the first leaves, and also if something in the first was wrong.
+- name: It joins, what a job reaches from it, and what its login may do in the cluster
+  timeout: 1080
+  run: |
+    failed=
+    bash /var/tmp/test-node || failed=1
+    bash /var/tmp/test-walls /var/tmp/cluster || failed=1
+    [ -z "$failed" ]

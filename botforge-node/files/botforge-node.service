@@ -1,0 +1,18 @@
+[Unit]
+Description=The fence round the jobs, then the node of a cluster
+ConditionPathExists=/etc/botforge-node/node.conf
+Wants=network-online.target containerd.service
+After=network-online.target cloud-config.target containerd.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# The join token, where it comes as a credential of the machine's.
+ImportCredential=botforge-node.token
+ExecStart=/usr/local/sbin/botforge-node up
+TimeoutStartSec=10min
+Restart=on-failure
+RestartSec=20
+
+[Install]
+WantedBy=multi-user.target

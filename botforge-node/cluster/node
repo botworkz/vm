@@ -1,0 +1,151 @@
+#!/bin/bash
+# The cluster's side of the build nodes, run where kubectl has an admin's login:
+#
+#   node walls LIST            the walls round their logins, for `kubectl apply -f -`
+#   node apart [--check | NAMESPACE/NAME...]
+#                              what runs on every node leaves the build nodes out: kube-proxy, Cilium,
+#                              and the DaemonSets that are named. --check only says which don't
+#   node label NAME            the label that brings jobs, once NAME has joined and no join token is left
+#
+# LIST has a line for each node: its name, its address and the range of its jobs, as in its node.conf.
+# Every name starts with PREFIX (`build-`), and no other node's does: it is all that the walls know a
+# login by. So they are applied before the first node joins, and again when the list changes.
+set -euo pipefail
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+prefix=${PREFIX:-build-}
+key=node-restriction.kubernetes.io/botforge-role
+die() { echo "node: $*" >&2; exit 1; }
+usage() { sed -n 's/^#   node/usage: node/p' "$0" >&2; exit 2; }
+[[ $prefix =~ ^[a-z0-9][-a-z0-9]*-$ ]] || die "PREFIX isn't the start of a node's name that ends with -: $prefix"
+
+# The list on stdin has real addresses, and no range that is part of another's or has a node in it.
+ranges() {
+    python3 -c '
+import ipaddress, sys
+seen, nodes = [], []
+try:
+    for line in sys.stdin:
+        w = line.split()
+        if len(w) != 3 or w[0].startswith("#"):
+            continue
+        nodes.append(ipaddress.IPv4Address(w[1]))
+        r = ipaddress.IPv4Network(w[2])
+        for other in seen:
+            if r != other and r.overlaps(other):
+                sys.exit(print(f"{r} and {other} overlap") or 1)
+        seen.append(r)
+    for r in seen:
+        for a in nodes:
+            if a in r:
+                sys.exit(print(f"{a} is a node, and in the range {r}") or 1)
+except ValueError as e:
+    sys.exit(print(e) or 1)
+'
+}
+
+walls() {
+    local ip='[0-9]{1,3}(\.[0-9]{1,3}){3}' name address jobs rest v text why seen=" " n=0 users=""
+    # One of no name, so that the map in the policies has its types without a node as well.
+    local nodes="'': ['', '']"
+    why=$(ranges < "$1") || die "$1: $why"
+    while read -r name address jobs rest || [[ -n $name ]]; do
+        [[ -n $name && $name != \#* ]] || continue
+        [[ $name =~ ^${prefix}[a-z0-9]([-a-z0-9]*[a-z0-9])?$ && ${#name} -le 63 ]] || die "$1: not a node's name that starts with $prefix: $name"
+        [[ $address =~ ^$ip$ && $jobs =~ ^$ip/[0-9]{1,2}$ && -z $rest ]] || die "$1: not NAME ADDRESS JOBS: $name $address $jobs $rest"
+        for v in "$name" "$address" "$jobs"; do
+            [[ $seen != *" $v "* ]] || die "$1: $v is there twice"
+            seen+="$v "
+        done
+        n=$((n + 1))
+        nodes+=", '$name': ['$address', '$jobs']"
+        users+="${users:+, }{kind: User, user: {name: 'system:node:$name'}}"
+    done < "$1"
+    text=$(< "$here/walls.yaml.in")
+    # Their share of the API server names each of them.
+    ((n > 0)) || text=${text%%$'\n---\n# The share'*}
+    text=${text//@PREFIX@/$prefix}
+    text=${text//@NODES@/$nodes}
+    printf '%s\n' "${text//@USERS@/$users}"
+}
+
+# One that doesn't tolerate the taint, or asks for a label that no build node has, doesn't get there anyway.
+# Every term of a DaemonSet's affinity has to leave them out: one that holds is enough for Kubernetes.
+# shellcheck disable=SC2016  # jq's own names
+terms='def terms: .spec.template.spec.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms // [];
+    def says: any(.matchExpressions[]?; .key == $key and .operator == "NotIn" and (.values | index("builds")));
+    def comes: any(.spec.template.spec.tolerations[]?;
+            ((.key // "") == "" or .key == "botforge/builds") and
+            ((.operator // "Equal") == "Exists" or (.value // "") == "true") and ((.effect // "NoSchedule") == "NoSchedule"))
+        and all((.spec.template.spec.nodeSelector // {}) | keys[]; test("^(beta[.])?kubernetes[.]io/(os|arch)$"));
+    def apart: (comes | not) or ((terms | length > 0) and all(terms[]; says));'
+left() {
+    kubectl get daemonsets -A -o json |
+        jq -r --arg key "$key" "$terms"' .items[] | select(apart | not) | "\(.metadata.namespace)/\(.metadata.name)"'
+}
+# By itself only those that are known to do without: kube-proxy and Cilium's. Each starts its pods again, one after the other.
+apart() {
+    local all each ns name patch
+    all=$(left)
+    for each in "$@"; do
+        [[ $'\n'$all$'\n' == *$'\n'"$each"$'\n'* ]] || die "$each is no DaemonSet, NAMESPACE/NAME, that goes to a build node"
+    done
+    for each in $all; do
+        ns=${each%/*} name=${each#*/}
+        case $each in
+        kube-system/kube-proxy | kube-system/cilium | kube-system/cilium-envoy) ;;
+        *) [[ " $* " == *" $each "* ]] || {
+            echo "node: $each is left as it is. If it can leave a node out: node apart $each" >&2
+            continue
+        } ;;
+        esac
+        patch=$(kubectl -n "$ns" get daemonset "$name" -o json | jq -c --arg key "$key" "$terms"'
+            (terms | if length == 0 then [{}] else . end
+                | map(if says then . else .matchExpressions += [{key: $key, operator: "NotIn", values: ["builds"]}] end)) as $t
+            | {spec: {template: {spec: {affinity: {nodeAffinity:
+                {requiredDuringSchedulingIgnoredDuringExecution: {nodeSelectorTerms: $t}}}}}}}')
+        kubectl -n "$ns" patch daemonset "$name" --type strategic -p "$patch" >/dev/null
+        kubectl -n "$ns" rollout status daemonset "$name" --timeout 5m >/dev/null ||
+            die "$each isn't up again in 5 minutes; what comes after it is as it was"
+        echo "$each leaves the build nodes out"
+    done
+}
+check() {
+    local all
+    all=$(left)
+    [[ -z $all ]] || die "these would go to a build node, and wait there for ever: ${all//$'\n'/ }"
+    echo "every DaemonSet leaves the build nodes out"
+}
+
+label() {
+    local name=$1 tokens policy ns pod
+    [[ $name == "$prefix"* ]] || die "$name doesn't start with $prefix, so the walls don't hold it"
+    for policy in botforge-nodes-take-jobs botforge-nodes-write-their-own; do
+        kubectl get validatingadmissionpolicybinding "$policy" -o name >/dev/null || die "the walls aren't there: $policy"
+        kubectl get validatingadmissionpolicy "$policy" -o json | jq -e --arg n "'$name': [" 'any(.spec.variables[]; .expression | contains($n))' >/dev/null ||
+            die "$name isn't on the walls' list"
+    done
+    check
+    # Who has one can ask for a login under any node's name, and root on the node can read its own.
+    tokens=$(kubectl -n kube-system get secrets --field-selector type=bootstrap.kubernetes.io/token -o name) ||
+        die "whether a join token is left isn't known"
+    [[ -z $tokens ]] || die "a join token is still good: kubeadm token delete $(xargs <<<"${tokens//secret\/bootstrap-token-/}")"
+    kubectl get node "$name" -o json | jq -e 'any(.spec.taints[]?; .key == "botforge/builds" and .effect == "NoSchedule")' >/dev/null ||
+        die "$name isn't there, or has no taint botforge/builds"
+    kubectl label node "$name" "$key=builds" --overwrite >/dev/null
+    # Until now the DaemonSets have made pods for it, which wait for ever and don't go by themselves.
+    kubectl get pods -A --field-selector status.phase=Pending -o json | jq -r --arg node "$name" '.items[]
+        | select((.spec.nodeName // "") == "" and any(.metadata.ownerReferences[]?; .kind == "DaemonSet"))
+        | select(any(.spec.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms[]?.matchFields[]?;
+            .key == "metadata.name" and .values == [$node]))
+        | "\(.metadata.namespace) \(.metadata.name)"' |
+        while read -r ns pod; do kubectl -n "$ns" delete pod "$pod" --wait=false </dev/null >&2; done
+    echo "$name has its label"
+}
+
+case "${1:-} $#" in
+"walls 2") walls "$2" ;;
+"apart 2") if [[ $2 == --check ]]; then check; else apart "$2"; fi ;;
+"apart "*) shift; apart "$@" ;;
+"label 2") label "$2" ;;
+*) usage ;;
+esac

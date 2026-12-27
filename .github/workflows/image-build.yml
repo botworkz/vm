@@ -36,8 +36,12 @@ jobs:
       run: |
         sudo apt-get update
         sudo apt-get install -y --no-install-recommends shellcheck
-        shellcheck \
-          */firstboot/*
+        shellcheck -x \
+          */firstboot/* \
+          botforge-node/cluster/node \
+          botforge-node/files/botforge-node \
+          botforge-node/test/node \
+          botforge-node/test/walls
 
     - name: Validate image build specs (YAML)
       run: |
@@ -107,6 +111,18 @@ jobs:
             !botwork-docker/test/**
             botwork/**
             !botwork/test/**
+            compose.yml
+            deps/botforge.Dockerfile
+            .github/workflows/image-build.yml
+            .github/workflows/_build.yml
+        - name: botforge-node
+          base-image: botwork-base
+          build-hash: |
+            botforge.yaml
+            botwork-base/**
+            !botwork-base/test/**
+            botforge-node/**
+            !botforge-node/test/**
             compose.yml
             deps/botforge.Dockerfile
             .github/workflows/image-build.yml

@@ -1,0 +1,168 @@
+type: botforge/build
+name: botforge-node
+image: "@artifact://botwork-base/botwork-base.qcow2"
+output: botforge-node.qcow2
+disk_size: 12G
+
+cloud_init:
+  bootcmd:
+  - - cloud-init-per
+    - once
+    - apt-cache-tmpfs
+    - sh
+    - -c
+    - >-
+      install -d -m 0755 /var/cache/apt && mountpoint -q /var/cache/apt ||
+      mount -t tmpfs -o size=512M,nodev,nosuid tmpfs /var/cache/apt
+  - - cloud-init-per
+    - once
+    - apt-lists-tmpfs
+    - sh
+    - -c
+    - >-
+      install -d -m 0755 /var/lib/apt/lists && mountpoint -q /var/lib/apt/lists
+      || mount -t tmpfs -o size=256M,nodev,nosuid tmpfs /var/lib/apt/lists
+  - - cloud-init-per
+    - once
+    - debconf-cache-tmpfs
+    - sh
+    - -c
+    - >-
+      install -d -m 0755 /var/cache/debconf && mountpoint -q /var/cache/debconf
+      || mount -t tmpfs -o size=64M,nodev,nosuid tmpfs /var/cache/debconf
+  - - cloud-init-per
+    - once
+    - dpkg-no-locales
+    - sh
+    - -c
+    - >-
+      printf
+      'path-exclude=/usr/share/locale/*\npath-include=/usr/share/locale/en*\npath-include=/usr/share/locale/C*\npath-include=/usr/share/locale/locale.alias\n'
+      > /etc/dpkg/dpkg.cfg.d/99-no-locales
+  - - cloud-init-per
+    - once
+    - apt-services-mask
+    - sh
+    - -c
+    - >-
+      systemctl stop unattended-upgrades.service apt-daily.service
+      apt-daily-upgrade.service 2>/dev/null || true; systemctl disable
+      unattended-upgrades.service apt-daily.timer apt-daily-upgrade.timer
+      2>/dev/null || true; systemctl mask unattended-upgrades.service
+      apt-daily.service apt-daily-upgrade.service 2>/dev/null || true
+  - - cloud-init-per
+    - once
+    - apt-no-recommends
+    - sh
+    - -c
+    - >-
+      printf 'APT::Install-Recommends "false";\nAPT::Install-Suggests "false";\n'
+      > /etc/apt/apt.conf.d/00no-recommends
+  package_update: true
+  package_upgrade: true
+  packages:
+  - apparmor
+  - conntrack
+  - ethtool
+  - iptables
+  - qemu-guest-agent
+  - socat
+  runcmd:
+  - [systemctl, unmask, unattended-upgrades.service, apt-daily.service, apt-daily-upgrade.service]
+  - [systemctl, enable, unattended-upgrades.service, apt-daily.timer, apt-daily-upgrade.timer]
+
+compress:
+  enabled: true
+  compressor_args:
+    cluster_size: "1M"
+  compressor_opts: -T0 -19
+  reclaim: fstrim
+
+files:
+- src: "@://botforge-node/files/botforge-node"
+  dest: /usr/local/sbin/botforge-node
+  mode: "0755"
+- src: "@://botforge-node/files/botforge-node.service"
+  dest: /etc/systemd/system/botforge-node.service
+- src: "@://botforge-node/files/versions.env"
+  dest: /etc/botforge-node/versions.env
+- src: "@://botforge-node/files/docker.asc"
+  dest: /etc/apt/keyrings/docker.asc
+- src: "@://botforge-node/files/kubernetes.asc"
+  dest: /etc/apt/keyrings/kubernetes.asc
+- src: "@://botforge-node/files/sysctl.conf"
+  dest: /etc/sysctl.d/99-botforge-node.conf
+- src: "@://botforge-node/files/modules.conf"
+  dest: /etc/modules-load.d/botforge-node.conf
+- src: "@://botforge-node/files/crictl.yaml"
+  dest: /etc/crictl.yaml
+- src: "@://botforge-node/files/kubelet.default"
+  dest: /etc/default/kubelet
+- src: "@://botforge-node/files/kubelet.conf"
+  dest: /etc/botforge-node/kubelet.conf.d/50-botforge-node.conf
+- src: "@://botforge-node/files/kubelet.service.conf"
+  dest: /etc/systemd/system/kubelet.service.d/50-botforge-node.conf
+- src: "@://botforge-node/files/logind.conf"
+  dest: /etc/systemd/logind.conf.d/unattended-upgrades-logind-maxdelay.conf
+- src: "@://botforge-node/files/resolved.conf"
+  dest: /etc/systemd/resolved.conf.d/50-botforge-node.conf
+- src: "@://botforge-node/files/ssh.service.conf"
+  dest: /etc/systemd/system/ssh.service.d/50-botforge-node.conf
+
+steps:
+- name: containerd and Kubernetes, pinned and held
+  run: |
+    . /etc/botforge-node/versions.env
+    export DEBIAN_FRONTEND=noninteractive
+    k8s="https://pkgs.k8s.io/core:/stable:/${K8S_MINOR}/deb/"
+    keys=/etc/apt/keyrings
+    fpr() { gpg --show-keys --with-colons "$1" | awk -F: '/^fpr:/ && !n++ {print $10}'; }
+    [ "$(fpr $keys/docker.asc)" = "$DOCKER_KEY_FPR" ]
+    [ "$(fpr $keys/kubernetes.asc)" = "$K8S_KEY_FPR" ]
+    echo "deb [arch=amd64 signed-by=$keys/docker.asc] https://download.docker.com/linux/debian trixie stable" \
+        > /etc/apt/sources.list.d/docker.list
+    echo "deb [signed-by=$keys/kubernetes.asc] $k8s /" > /etc/apt/sources.list.d/kubernetes.list
+    apt-get update
+    # The kubelet's package may start it, and what it needs isn't there yet.
+    systemctl mask --runtime kubelet
+    # /etc/default/kubelet and crictl.yaml are there already, and stay.
+    apt-get install -y -o Dpkg::Options::=--force-confold \
+        "containerd.io=$CONTAINERD_PKG_VERSION" "kubeadm=$K8S_PKG_VERSION" \
+        "kubelet=$K8S_PKG_VERSION" "cri-tools=$CRI_TOOLS_PKG_VERSION"
+    apt-mark hold containerd.io kubeadm kubelet cri-tools
+    systemctl unmask --runtime kubelet
+    # botforge-node starts it, behind the fence.
+    systemctl disable kubelet
+- name: containerd for Kubernetes, and the one image that a node needs
+  run: |
+    . /etc/botforge-node/versions.env
+    modprobe overlay
+    modprobe br_netfilter
+    sysctl --system > /dev/null
+    # The package's own configuration has Kubernetes' interface switched off.
+    conf=/etc/containerd/config.toml
+    containerd config default > "$conf"
+    pause="$(kubeadm config images list --kubernetes-version "v${K8S_PKG_VERSION%-*}" | grep /pause:)"
+    sed -i -E "s/SystemdCgroup = false/SystemdCgroup = true/; s#sandbox = '.*'#sandbox = '${pause}'#" "$conf"
+    grep -q 'SystemdCgroup = true' "$conf"
+    grep -qF "sandbox = '$pause'" "$conf"
+    systemctl enable containerd
+    systemctl restart containerd
+    crictl pull "$pause"
+- name: The node, started at each boot
+  run: |
+    chmod 0700 /etc/botforge-node
+    systemctl enable botforge-node
+- uses: "@://shared/cleanup.steps.yaml"
+  with:
+    docker-prune: false
+- name: Nothing secret in it, and nothing that two machines would share
+  run: |
+    [ ! -s /etc/machine-id ]
+    [ -z "$(find /etc/ssh -name 'ssh_host_*')" ]
+    [ -z "$(find /etc/kubernetes /var/lib/kubelet -name '*.conf' -o -name '*.pem' -o -name '*.key' 2>/dev/null)" ]
+    [ ! -e /etc/botforge-node/token ]
+    [ ! -e /etc/botforge-node/node.conf ]
+    # No account has a password.
+    awk -F: '$2 !~ /^[!*]/ { print $1; n = 1 } END { exit n }' /etc/shadow
+- uses: "@://shared/report.steps.yaml"

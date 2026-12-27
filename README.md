@@ -16,6 +16,7 @@ in, so no pre-shared key is needed at test time either.
 | [`botwork-base`](botwork-base/) | — | `botwork-base.qcow2` | Minimal Debian 13 Trixie cloud image with base provisioning |
 | [`botwork-docker`](botwork-docker/) | `botwork-base` | `debian-13-botwork-docker.qcow2` | Debian 13 Trixie image with Docker CE and the `bot` user in the `docker` group |
 | [`botwork`](botwork/) | `botwork-docker` | `debian-13-botwork.qcow2` | Debian 13 Trixie image with the full botwork stack pre-baked ([details](botwork/README.md)) |
+| [`botforge-node`](botforge-node/) | `botwork-base` | `botforge-node.qcow2` | Debian 13 Trixie image that joins a Kubernetes cluster as a node for builds and tests, with KVM ([details](botforge-node/README.md)) |
 
 ## Dependency model
 
