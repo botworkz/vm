@@ -1,0 +1,205 @@
+#!/bin/bash
+# The machine as a node that runs the builder's jobs. botforge-node.service runs it at each start:
+#
+#   botforge-node up       the fence, then the join if there was none yet, then the kubelet
+#   botforge-node fence    the fence alone
+#
+# It runs code that nobody may have read, so nothing of the cluster's is on it but its kubelet: no
+# network plugin, no kube-proxy. In their place it has a bridge of its own for the jobs, a fence round
+# that, and a runtime with /dev/kvm. A failure leaves the machine without a kubelet, so no job ever
+# runs outside the fence.
+#
+# /etc/botforge-node/node.conf says what it joins, a KEY=VALUE a line. README.md has the keys. The one
+# secret, the join token, is apart: a systemd credential, or the file `token` beside it.
+set -euo pipefail
+die() { echo "botforge-node: $*" >&2; exit 1; }
+dir=/etc/botforge-node
+bridge=builds0
+
+ip='[0-9]{1,3}(\.[0-9]{1,3}){3}'
+port='[0-9]{1,5}'
+declare -A conf=()
+while IFS= read -r line || [[ -n $line ]]; do
+    [[ -n $line && $line != \#* ]] || continue
+    key=${line%%=*}
+    case $key in
+    name | api | ca-cert-hash | jobs | cluster | shut | open | address) ;;
+    *) die "node.conf has a line that isn't one of its keys: $key" ;;
+    esac
+    [[ $line == *=* ]] || die "node.conf: $key has no value"
+    conf[$key]=${line#*=}
+done < "$dir/node.conf"
+
+# each KEY PATTERN: its words, each of that form.
+each() {
+    local w words
+    read -ra words <<< "${conf[$1]:-}"
+    for w in "${words[@]}"; do
+        [[ $w =~ ^$2$ ]] || die "node.conf: $1 has '$w', which isn't of its form"
+        echo "$w"
+    done
+}
+# one KEY PATTERN: the same, for what there has to be one of.
+one() {
+    [[ ${conf[$1]:-} =~ ^$2$ ]] || die "node.conf: $1 is missing, or isn't of its form"
+    echo "${conf[$1]}"
+}
+api=$(one api "$ip:$port")
+jobs=$(one jobs "$ip/[0-9]{1,2}")
+[[ -n ${conf[cluster]:-} ]] || die "node.conf: cluster is missing: the ranges of the cluster's pods and services"
+cluster=$(each cluster "$ip/[0-9]{1,2}")
+# What a job isn't to reach and only the operator knows. That there is nothing has to be said.
+[[ -n ${conf[shut]:-} ]] || die "node.conf: shut is missing: the cluster's other machines, and this one's own public address, or none"
+shut=""
+[[ ${conf[shut]} == none ]] || shut=$(each shut "$ip(/[0-9]{1,2})?")
+open=$(each open "$ip:$port")
+! grep -qF "${api%:*}:" <<< "$open" || die "node.conf: open has the API server, which no job is to reach"
+
+# What no job reaches anywhere: this machine's surroundings. All private and link-local ranges, with
+# most hosters' metadata in them, and single addresses that a hoster uses outside of those.
+fixed="0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.0.0.0/24
+    192.168.0.0/16 198.18.0.0/15 224.0.0.0/3 168.63.129.16"
+
+fence() {
+    [[ -c /dev/kvm ]] || die "no /dev/kvm: this machine can't start a VM"
+    local r resolv=/run/systemd/resolve/resolv.conf
+    [[ -e $resolv ]] || resolv=/etc/resolv.conf
+
+    # Its ports are isolated: a job reaches the way out, and no other job.
+    install -d -m 0755 /etc/cni/net.d
+    cat > /etc/cni/net.d/10-builds.conflist <<C
+{"cniVersion": "1.0.0", "name": "builds", "plugins": [
+  {"type": "bridge", "bridge": "$bridge", "isGateway": true, "ipMasq": true, "portIsolation": true,
+   "ipam": {"type": "host-local", "ranges": [[{"subnet": "$jobs"}]], "routes": [{"dst": "0.0.0.0/0"}]}}]}
+C
+
+    # A job's packets leave with the machine's address, so whatever lets the machine through lets them
+    # through too. First what is shut to all, then what is opened, by address and port, then the rest
+    # that is shut. A chain that is named here is emptied and filled in one step.
+    {
+        echo "*filter"
+        echo ":BOTFORGE-IN - [0:0]"
+        echo ":BOTFORGE-FWD - [0:0]"
+        echo "-A BOTFORGE-IN -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT"
+        echo "-A BOTFORGE-IN -j REJECT"
+        echo "-A BOTFORGE-FWD -o $bridge -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT"
+        echo "-A BOTFORGE-FWD -o $bridge -j REJECT"
+        echo "-A BOTFORGE-FWD -d ${api%:*} -j REJECT"
+        while read -r r; do
+            [[ $r != 127.* ]] || continue
+            echo "-A BOTFORGE-FWD -d $r -p udp --dport 53 -j ACCEPT"
+            echo "-A BOTFORGE-FWD -d $r -p tcp --dport 53 -j ACCEPT"
+        done < <(sed -nE "s/^nameserver +($ip) *$/\1/p" "$resolv")
+        for r in $open; do echo "-A BOTFORGE-FWD -d ${r%:*} -p tcp --dport ${r#*:} -j ACCEPT"; done
+        for r in $cluster $shut $fixed; do echo "-A BOTFORGE-FWD -d $r -j REJECT"; done
+        echo COMMIT
+    } | iptables-restore --noflush
+    printf '%s\n' '*filter' ':BOTFORGE - [0:0]' '-A BOTFORGE -j REJECT' COMMIT | ip6tables-restore --noflush
+    jump iptables INPUT -i "$bridge" -j BOTFORGE-IN
+    jump iptables FORWARD -i "$bridge" -j BOTFORGE-FWD
+    jump iptables FORWARD -o "$bridge" -j BOTFORGE-FWD
+    jump ip6tables INPUT -i "$bridge" -j BOTFORGE
+    jump ip6tables FORWARD -i "$bridge" -j BOTFORGE
+    jump ip6tables FORWARD -o "$bridge" -j BOTFORGE
+    runtime
+}
+# jump COMMAND CHAIN ARGS...: the rule is in the chain, once.
+jump() { local c=$1 chain=$2; shift 2; "$c" -C "$chain" "$@" 2>/dev/null || "$c" -I "$chain" 1 "$@"; }
+
+# The runtime `kvm`: the usual one with /dev/kvm. A job's user is one of its own user namespace, so in
+# no group of the machine's: the device is open to all, as few are here.
+runtime() {
+    local toml=/etc/containerd/config.toml runtimes="plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes"
+    echo 'KERNEL=="kvm", MODE="0666"' > /etc/udev/rules.d/99-botforge-node.rules
+    chmod 0666 /dev/kvm
+    ! grep -qF "[$runtimes.kvm]" "$toml" || return 0
+    # containerd takes a table that it doesn't know without a word: this one is where runc's is.
+    grep -qE "^ *\[${runtimes//./\\.}\.runc\]" "$toml" || die "$toml has no runtime runc where it was"
+    ctr oci spec | jq '
+        .linux.devices += [{path: "/dev/kvm", type: "c", major: 10, minor: 232, fileMode: 438, uid: 0, gid: 0}]
+        | .linux.resources.devices += [{allow: true, type: "c", major: 10, minor: 232, access: "rw"}]
+        ' > /etc/containerd/kvm.json
+    cat >> "$toml" <<C
+
+[$runtimes.kvm]
+runtime_type = 'io.containerd.runc.v2'
+base_runtime_spec = '/etc/containerd/kvm.json'
+[$runtimes.kvm.options]
+SystemdCgroup = true
+C
+    systemctl restart containerd
+}
+
+join() {
+    local name hash address token="" file
+    name=$(one name '[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?')
+    hash=$(one ca-cert-hash 'sha256:[0-9a-f]{64}')
+    for file in "${CREDENTIALS_DIRECTORY:-/nonexistent}/botforge-node.token" "$dir/token"; do
+        [[ -n $token || ! -e $file ]] || token=$(tr -d '[:space:]' < "$file")
+    done
+    [[ $token =~ ^[a-z0-9]{6}\.[a-z0-9]{16}$ ]] || die "no join token, or not one of kubeadm's"
+    address=$(node_address)
+    umask 077
+    file=$(mktemp /run/botforge-node.XXXXXX)
+    # shellcheck disable=SC2064  # this file, whatever the name means later
+    trap "rm -f '$file'" EXIT
+    cat > "$file" <<C
+apiVersion: kubeadm.k8s.io/v1beta4
+kind: JoinConfiguration
+discovery:
+  bootstrapToken:
+    apiServerEndpoint: "$api"
+    token: "$token"
+    caCertHashes: ["$hash"]
+nodeRegistration:
+  name: "$name"
+  criSocket: unix:///run/containerd/containerd.sock
+  kubeletExtraArgs:
+  - {name: node-ip, value: "$address"}
+  taints:
+  - {key: botforge/builds, value: "true", effect: NoSchedule}
+C
+    # What a join that broke off leaves would stop every later one, with a new token too.
+    [[ ! -e /etc/kubernetes/pki/ca.crt ]] || kubeadm reset --force --cri-socket unix:///run/containerd/containerd.sock
+    kubeadm join --config "$file"
+    rm -f "$dir/token"
+}
+node_address() {
+    local a=${conf[address]:-}
+    [[ -n $a ]] || a=$(ip -4 -o route get "${api%:*}" | sed -nE "s/.* src ($ip).*/\1/p")
+    [[ $a =~ ^$ip$ ]] || die "no address for the node, or not an IPv4 one: '$a'"
+    echo "$a"
+}
+
+# The cluster may name its API server otherwise than node.conf does, with several machines behind the
+# name. No job is to reach any of them, and the fence can't go by a name.
+servers_are_shut() {
+    local host a found
+    host=$(sed -nE 's#^ *server: https://([^:/]+)(:[0-9]+)?/?$#\1#p' /etc/kubernetes/kubelet.conf)
+    [[ -n $host ]] || die "kubelet.conf names no API server"
+    found=$(getent ahostsv4 "$host" | awk '{ print $1 }' | sort -u)
+    [[ -n $found ]] || die "the cluster's API server, $host, has no address"
+    for a in $found; do
+        # shellcheck disable=SC2086  # words, each a range
+        python3 -c '
+import ipaddress, sys
+a = ipaddress.ip_address(sys.argv[1])
+sys.exit(not any(a in ipaddress.ip_network(n, strict=False) for n in sys.argv[2:]))
+' "$a" "${api%:*}" $cluster $shut $fixed || die "the cluster's API server, $host, has the address $a: it has to be in shut"
+        ! grep -qF "$a:" <<< "$open" || die "open has $a, an address of the cluster's API server"
+    done
+}
+
+case ${1:-} in
+fence) fence ;;
+up)
+    fence
+    if [[ ! -e /etc/kubernetes/kubelet.conf ]]; then
+        join
+    fi
+    # In a shell of its own: the join has started the kubelet.
+    (servers_are_shut) || { systemctl stop kubelet; exit 1; }
+    systemctl start kubelet
+    ;;
+*) die "usage: botforge-node up | fence" ;;
+esac

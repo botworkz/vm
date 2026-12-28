@@ -1,0 +1,206 @@
+#!/bin/bash
+# The machine as a node, by itself: it joins, to a kubeadm that only keeps what it was given. Then a
+# control plane is made on the same machine, to start jobs on its bridge. Beside each thing that a job
+# doesn't reach stands one that it does, by the same command, and at the end all of them with the
+# fence down: it was the fence that stopped them.
+# shellcheck disable=SC2317,SC2329  # yes and no call what they are given
+set -euo pipefail
+trap 'echo "failed at line $LINENO: $BASH_COMMAND" >&2' ERR
+status=0
+ok() { echo "ok      $*"; }
+bad() { echo "NOT OK  $*"; status=1; }
+yes() { local w=$1 out; shift; if out=$("$@" 2>&1); then ok "yes: $w"; else bad "no: $w: $out"; fi; }
+no() { local w=$1 out; shift; if out=$("$@" 2>&1); then bad "yes: $w: $out"; else ok "no: $w"; fi; }
+# no_for WHY WHAT COMMAND...: it fails, and says why.
+no_for() {
+    local why=$1 w=$2 out; shift 2
+    if out=$("$@" 2>&1); then bad "yes: $w: $out"
+    elif [[ $out == *"$why"* ]]; then ok "no: $w: $why"
+    else bad "no, but for another reason: $w: $out"; fi
+}
+# shellcheck source=botforge-node/files/versions.env
+. /etc/botforge-node/versions.env
+work=$(mktemp -d)
+chmod 0755 "$work"
+dir=/etc/botforge-node
+node=$(ip -4 -o route get 1.1.1.1 | sed -n 's/.* src \([0-9.]*\).*/\1/p')
+api=192.0.2.1 other=192.0.2.2 machine=192.0.2.3 cache=10.99.0.2 pods=10.244.0.0/16 services=10.96.0.0/12
+if [[ -c /dev/kvm ]]; then kvm=yes; else
+    echo "no /dev/kvm in this VM: a stand-in, and that a job opens it isn't tried"
+    kvm='' ; mknod /dev/kvm c 10 232
+fi
+
+echo "== what it is told"
+conf() {  # [KEY=VALUE...]: those of a right one, changed; KEY= takes one out
+    local -A c=([name]=build-000 [api]=$api:6443 [ca-cert-hash]=sha256:$(printf %064d 0) [jobs]=198.51.100.0/24
+        [cluster]="$pods $services" [shut]="$machine" [open]="$cache:8080")
+    local a k
+    for a in "$@"; do c[${a%%=*}]=${a#*=}; done
+    for k in "${!c[@]}"; do [[ -z ${c[$k]} ]] || echo "$k=${c[$k]}"; done > "$dir/node.conf"
+}
+fence() { botforge-node fence; }
+mkdir "$work/bin"
+# It wants the fence up before it runs.
+printf '%s\n' '#!/bin/sh' 'iptables -C FORWARD -i builds0 -j BOTFORGE-FWD || exit 8' \
+    "[ \"\$1\" != reset ] || { rm /etc/kubernetes/pki/ca.crt; echo \"\$*\" >> $work/reset; exit 0; }" \
+    "[ ! -e /etc/kubernetes/pki/ca.crt ] || exit 9" "cp \"\$3\" $work/kept" \
+    "printf '    server: https://%s:6443\n' \"\$(cat $work/server)\" > /etc/kubernetes/kubelet.conf" > "$work/bin/kubeadm"
+# There is no kubelet to start yet. All else is as asked.
+printf '%s\n' '#!/bin/sh' "echo \"\$*\" >> $work/systemctl" "case \"\$2\" in kubelet) ;; *) exec /usr/bin/systemctl \"\$@\" ;; esac" > "$work/bin/systemctl"
+chmod +x "$work"/bin/*
+up() { PATH="$work/bin:$PATH" botforge-node up; }
+for key in name api ca-cert-hash jobs cluster shut; do
+    conf "$key="
+    no_for "node.conf: $key is missing" "without $key" up
+done
+conf "shut=10.0.0.0/8;x"; no_for "isn't of its form" "with something else for an address" up
+conf "open=$api:80"; no_for "which no job is to reach" "with the API server opened" up
+conf; echo "shutt=$machine" >> "$dir/node.conf"; no_for "isn't one of its keys" "with a key that isn't one" up
+conf; no_for "no join token" "without a token" up
+[[ ! -e $work/kept ]] || bad "it came as far as kubeadm"
+
+echo "== it joins"
+install -d /etc/kubernetes/pki
+echo abcdef.0123456789abcdef > "$dir/token"
+echo "$api" > "$work/server"
+touch /etc/kubernetes/pki/ca.crt  # as a join leaves it that broke off
+yes "with all of it, and the fence stands before kubeadm runs" up
+yes "it has its taint" grep -qF '{key: botforge/builds, value: "true", effect: NoSchedule}' "$work/kept"
+yes "what a broken join left is cleared once" test "$(grep -c '^reset --force' "$work/reset")" = 1
+yes "and its name" grep -qF 'name: "build-000"' "$work/kept"
+no "the token is still there" test -e "$dir/token"
+no "nor is what was made with it" grep -rqs abcdef.0123456789abcdef /run --include='botforge-node*'
+yes "the kubelet is started last" test "$(tail -n 1 "$work/systemctl")" = "start kubelet"
+rules() { iptables -S; ip6tables -S; }
+rules > "$work/rules"
+rm "$work/kept"
+yes "again, as at a later start" up
+no "it joins again" test -e "$work/kept"
+yes "and the rules are the same" diff "$work/rules" <(rules)
+echo "192.0.2.9 api.example" >> /etc/hosts
+sed -i "s/$api/api.example/" /etc/kubernetes/kubelet.conf
+no_for "192.0.2.9: it has to be in shut" "an API server behind a name, at an address that a job reaches" up
+yes "it takes the kubelet with it" test "$(tail -n 1 "$work/systemctl")" = "stop kubelet"
+conf "shut=$machine 192.0.2.8/29"
+yes "with that address shut" up
+rm /etc/kubernetes/kubelet.conf
+conf
+
+echo "== a cluster on it, for its jobs"
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -qq
+apt-get install -y -qq "kubectl=$K8S_PKG_VERSION" >/dev/null
+kubeadm init --kubernetes-version "v${K8S_PKG_VERSION%-*}" --pod-network-cidr="$pods" --service-cidr="$services" \
+    --cri-socket=unix:///run/containerd/containerd.sock --ignore-preflight-errors=NumCPU,Mem \
+    > "$work/init" 2>&1 || { tail -n 30 "$work/init"; exit 1; }
+export KUBECONFIG=/etc/kubernetes/admin.conf
+kubectl taint nodes --all node-role.kubernetes.io/control-plane- >/dev/null
+kubectl wait --for=condition=Ready node --all --timeout=4m
+yes "the kubelet has our drop-in" test "$(kubectl get --raw "/api/v1/nodes/$(hostname -s)/proxy/configz" | jq .kubeletconfig.podPidsLimit)" = 4096
+kubectl create namespace builds >/dev/null
+kubectl apply -f - >/dev/null <<'C'
+apiVersion: node.k8s.io/v1
+kind: RuntimeClass
+metadata: {name: kvm}
+handler: kvm
+C
+kubectl -n builds wait --for=create serviceaccount/default --timeout=1m >/dev/null
+# What is round the machine: the API server's stand-in, what a job may reach, and one address of each
+# sort that it may not.
+shut=("$machine" 10.99.0.1 172.16.9.1 192.168.9.1 100.100.100.200 169.254.169.254 192.0.0.192 198.18.0.1 168.63.129.16 10.244.9.1 10.96.0.99)
+ip netns add beside
+ip link add beside0 type veth peer name eth0 netns beside
+ip addr add 192.0.2.254/24 dev beside0
+ip link set beside0 up
+ip -n beside addr add "$api/24" dev eth0
+ip -n beside link set eth0 up
+ip -n beside link set lo up
+ip -n beside route add default via 192.0.2.254
+for a in "$other" "$cache" "${shut[@]}"; do
+    ip -n beside addr replace "$a/32" dev eth0
+    ip route replace "$a/32" via "$api" dev beside0
+done
+echo hello > "$work/hello"
+for p in 8080 8082; do systemd-run -q --unit "beside-$p" ip netns exec beside python3 -m http.server -d "$work" "$p"; done
+systemd-run -q --unit of-the-node python3 -m http.server -d "$work" 8081
+image=docker.io/library/busybox:1.38.0@sha256:850f8d5ddea5167d5818f023fbbf809d9dcffc9d3c844e597e26b27b401ab7d5
+job() {  # NAME [A LINE OF THE SPEC]
+    kubectl -n builds apply -f - >/dev/null <<C
+apiVersion: v1
+kind: Pod
+metadata: {name: $1}
+spec:
+  hostUsers: false
+  $2
+  automountServiceAccountToken: false
+  enableServiceLinks: false
+  dnsPolicy: Default
+  terminationGracePeriodSeconds: 1
+  securityContext: {runAsNonRoot: true, runAsUser: 1000, seccompProfile: {type: RuntimeDefault}}
+  containers:
+  - name: job
+    image: "$image"
+    command: [sh, -c, "echo hello > /work/hello; exec httpd -f -p 8080 -h /work"]
+    securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
+    volumeMounts: [{name: work, mountPath: /work}]
+  volumes: [{name: work, emptyDir: {}}]
+C
+}
+job one "runtimeClassName: kvm"; job two ""
+kubectl -n builds wait --for=condition=Ready pod/one pod/two --timeout=3m || { kubectl -n builds describe pods | tail -n 40; exit 1; }
+in_job() { kubectl -n builds exec "$1" -- "${@:2}"; }
+address() { kubectl -n builds get pod "$1" -o 'jsonpath={.status.podIP}'; }
+get() { in_job one wget -T 3 -q -O - "http://$1/hello"; }
+from_node() { curl -sSf --max-time 3 "http://$1/hello"; }
+one=$(address one) two=$(address two)
+
+echo "== what a job reaches"
+if [[ $one == 198.51.100.* && $two == 198.51.100.* ]]; then ok "the jobs have addresses of their range: $one, $two"; else bad "the jobs' addresses: $one, $two"; fi
+for _ in $(seq 20); do ! from_node "$other:8080" >/dev/null 2>&1 || ! from_node "$node:8081" >/dev/null 2>&1 || break; sleep 1; done
+yes "what is outside" get "$other:8080"
+yes "a name, by the machine's resolver" in_job one nslookup -type=a deb.debian.org
+yes "the port of a private address that is opened" get "$cache:8080"
+yes "the machine reaches another port there" from_node "$cache:8082"
+no "a job doesn't" get "$cache:8082"
+for a in "$api" "${shut[@]}"; do
+    yes "the machine reaches $a" from_node "$a:8080"
+    no "a job doesn't" get "$a:8080"
+done
+yes "the machine reaches a service of its own" from_node "$node:8081"
+no "a job doesn't, by the machine's address" get "$node:8081"
+no "nor by the bridge's" get "198.51.100.1:8081"
+yes "the machine reaches the other job" from_node "$two:8080"
+no "a job doesn't" get "$two:8080"
+no "what is outside reaches no job" ip netns exec beside curl -sSf --max-time 3 "http://$one:8080/hello"
+no "a job has an IPv6 address to go out by" in_job one sh -c 'ip -6 route | grep default'
+
+echo "== the same with the fence down"
+iptables -F BOTFORGE-FWD
+iptables -F BOTFORGE-IN
+for a in "$api" "${shut[@]}" "$node:8081" "$cache:8082"; do
+    [[ $a == *:* ]] || a=$a:8080
+    yes "a job reaches $a" get "$a"
+done
+yes "and is reached" ip netns exec beside curl -sSf --max-time 3 "http://$one:8080/hello"
+no "but still reaches no other job" get "$two:8080"
+yes "the fence is put back" fence
+no "a job doesn't reach the API server's address" get "$api:8080"
+
+echo "== /dev/kvm"
+[[ -z $kvm ]] || yes "a job of the runtime kvm opens it" in_job one sh -c ': <> /dev/kvm'
+yes "it is there for a job of that runtime" in_job one test -c /dev/kvm
+no "a job of the usual runtime has it" in_job two test -e /dev/kvm
+
+echo "== the kubelet doesn't start without the fence"
+systemctl stop kubelet
+iptables -D FORWARD -i builds0 -j BOTFORGE-FWD
+no "without it" systemctl start kubelet
+systemctl stop kubelet
+conf "shut=$machine $node"
+# Its own unit, as at a start of the machine: the fence, no join, the kubelet.
+yes "by the machine's own unit" systemctl start botforge-node
+yes "which put the fence up" iptables -C FORWARD -i builds0 -j BOTFORGE-FWD
+yes "and started it" systemctl is-active kubelet
+mv /dev/kvm "$work/kvm"
+no_for "no /dev/kvm" "a machine without /dev/kvm" fence
+exit "$status"

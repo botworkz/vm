@@ -1,0 +1,3 @@
+# The drop-in over the cluster's configuration. And a look at each container's open files once a
+# minute, not each ten seconds: with many processes that alone keeps a CPU busy.
+KUBELET_EXTRA_ARGS=--config-dir=/etc/botforge-node/kubelet.conf.d --housekeeping-interval=60s

@@ -72,6 +72,9 @@ assets:
     filename: mcp-echo.tar
 
 plans:
+  botforge-node:
+    build: botforge-node/build.yaml
+    test: botforge-node/test.yaml
   botwork:
     build: botwork/build.yaml
     test: botwork/test.yaml

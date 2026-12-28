@@ -1,0 +1,239 @@
+#!/bin/bash
+# The walls round a build node, asked as root there, with a kubelet's own login: a certificate for
+# system:node:build-000. No such node runs: what a lost one could send is sent by kubectl. Beside each
+# thing that is refused stands one that isn't, and a refusal counts only if the wall that is meant gave it.
+# It needs the cluster that ./node leaves.
+#
+#   walls DIR      DIR: botforge-node/cluster
+# shellcheck disable=SC2317,SC2329  # yes and no call what they are given
+set -uo pipefail
+status=0
+# It goes on, so that one run says all that is wrong.
+trap 'echo "NOT OK  line $LINENO: $BASH_COMMAND"; status=1' ERR
+cd "${1:?the directory cluster}" || exit 1
+export KUBECONFIG=/etc/kubernetes/admin.conf
+[[ -e $KUBECONFIG ]] || { echo "there is no cluster"; exit 1; }
+work=$(mktemp -d /run/walls.XXXXXX)
+trap 'rm -rf "$work"' EXIT
+me=build-000 address=192.0.2.10 jobs=198.51.100.0/24
+image=registry.example/job@sha256:$(printf 'a%.0s' {1..64})
+main=$(kubectl get nodes -o 'jsonpath={.items[0].metadata.name}')
+role=node-restriction.kubernetes.io/botforge-role
+
+bad() { echo "NOT OK  $*"; status=1; }
+yes() { local w=$1 out; shift; if out=$("$@" 2>&1); then echo "ok      yes: $w"; else bad "refused: $w: $out"; fi; }
+# no WHAT WHOSE COMMAND...: it is refused, in WHOSE words (one of them, if they are several lines).
+no() {
+    local w=$1 whose=$2 out by=Kubernetes; shift 2
+    if out=$("$@" 2>&1); then bad "went through: $w"; return; fi
+    [[ ! $out =~ ValidatingAdmissionPolicy\ \'([a-z-]+)\' ]] || by=${BASH_REMATCH[1]}
+    if grep -qF -- "$whose" <<<"$out"; then echo "ok      no: $w ($by)"; else bad "refused, but not by '$whose': $w: $out"; fi
+}
+# login NAME: a kubelet's certificate for that node, as the cluster's own authority signs it.
+login() {
+    openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout "$work/$1.key" \
+        -subj "/O=system:nodes/CN=system:node:$1" -out "$work/$1.csr" 2>/dev/null
+    kubectl create -f - >/dev/null <<C
+apiVersion: certificates.k8s.io/v1
+kind: CertificateSigningRequest
+metadata: {name: test-$1}
+spec: {request: $(base64 -w0 "$work/$1.csr"), signerName: kubernetes.io/kube-apiserver-client-kubelet, usages: [digital signature, client auth]}
+C
+    kubectl certificate approve "test-$1" >/dev/null
+    for _ in $(seq 30); do
+        kubectl get csr "test-$1" -o 'jsonpath={.status.certificate}' | base64 -d > "$work/$1.crt"
+        [[ ! -s $work/$1.crt ]] || break
+        sleep 1
+    done
+    kubectl config view --raw --minify --flatten -o json | jq --arg c "$(base64 -w0 "$work/$1.crt")" \
+        --arg k "$(base64 -w0 "$work/$1.key")" \
+        '.users[0].user = {"client-certificate-data": $c, "client-key-data": $k}' > "$work/$1.conf"
+}
+as() { local n=$1; shift; KUBECONFIG=$work/$n.conf kubectl "$@"; }
+b() { as "$me" "$@"; }
+send() { as "$1" create --validate=false "${@:2}" -f -; }
+# A kubelet sends a patch and reads nothing first, which kubectl does and it may not.
+server=$(kubectl config view --minify -o 'jsonpath={.clusters[0].cluster.server}')
+patch() {  # PATH JSON
+    local out
+    out=$(curl -sS -X PATCH --cacert /etc/kubernetes/pki/ca.crt --cert "$work/$me.crt" --key "$work/$me.key" \
+        -H 'Content-Type: application/merge-patch+json' -d "$2" -w '\n%{http_code}' "$server$1")
+    [[ ${out##*$'\n'} == 200 ]] || { jq -r .message <<<"${out%$'\n'*}"; return 1; }
+}
+
+kubectl create namespace builds >/dev/null 2>&1 || kubectl -n builds delete pods --all --now >/dev/null
+echo "== what runs on every node"
+no "that they all leave the build nodes out, before" "kube-system/kube-proxy" ./node apart --check
+daemons() {  # NAME, and a line of its pods' spec
+    kubectl apply -f - >/dev/null <<C
+apiVersion: apps/v1
+kind: DaemonSet
+metadata: {name: $1, namespace: default}
+spec:
+  selector: {matchLabels: {app: $1}}
+  updateStrategy: {type: OnDelete}
+  template:
+    metadata: {labels: {app: $1}}
+    spec:
+      $2
+      containers: [{name: c, image: "$image"}]
+C
+}
+daemons everywhere "tolerations: [{operator: Exists}]"
+daemons nowhere "tolerations: [{key: other, operator: Exists}]"
+printf '%s\n' "nodeSelector: {gpu: 'yes'}" "      tolerations: [{operator: Exists}]" > "$work/gpu"
+daemons gpu "$(< "$work/gpu")"
+yes "they are made to" ./node apart
+no "but one that isn't known is left" "wait there for ever: default/everywhere" ./node apart --check
+no "one named that doesn't go there" "default/nowhere is no DaemonSet" ./node apart default/nowhere
+kubectl -n default delete daemonset nowhere gpu >/dev/null
+./node apart default/everywhere >"$work/apart" 2>&1 || true
+yes "it is when it is named" ./node apart --check
+kubectl -n default delete daemonset everywhere >/dev/null
+yes "and all do" ./node apart --check
+
+echo "== the list"
+: > "$work/none"
+echo "$me $address $jobs" > "$work/list"
+echo "worker-000 $address $jobs" > "$work/other"
+no "a name with another start" "not a node's name that starts with build-" ./node walls "$work/other"
+printf '%s\n' "$me $address 198.18.4.0/23" "build-001 192.0.2.11 198.18.5.0/24" > "$work/other"
+no "two whose ranges overlap" "overlap" ./node walls "$work/other"
+echo "$me 999.0.0.1 $jobs" > "$work/other"
+no "an address that is none" "999.0.0.1" ./node walls "$work/other"
+printf '%s\n%s' "$me $address $jobs" "build-001 192.0.2.11 198.51.101.0/24" > "$work/other"
+yes "a last line without an end is one" grep -q "'build-001': \['192.0.2.11'" <(./node walls "$work/other")
+printf '%s\n' "$me $address $jobs" "build-001 192.0.2.11 $jobs" > "$work/other"
+no "two nodes with one range" "is there twice" ./node walls "$work/other"
+apply() { ./node walls "$work/$1" | kubectl apply -f - >/dev/null; }
+apply none
+login "$me"; login build-001; login worker-009
+node() {  # NAME [JQ]: the Node a kubelet would send
+    jq -n --arg n "$1" --arg a "$address" '{apiVersion: "v1", kind: "Node",
+        metadata: {name: $n, labels: {"kubernetes.io/hostname": $n, "kubernetes.io/os": "linux"}},
+        spec: {taints: [{key: "botforge/builds", value: "true", effect: "NoSchedule"}]},
+        status: {addresses: [{type: "InternalIP", address: $a}, {type: "Hostname", address: $n}],
+                 daemonEndpoints: {kubeletEndpoint: {Port: 10250}},
+                 capacity: {cpu: "8", memory: "16Gi", pods: "20"}, allocatable: {cpu: "8", memory: "16Gi", pods: "20"}}}' |
+        jq "${2:-.}"
+}
+make_node() { node "$1" "${2:-.}" | send "$1"; }
+# A policy holds a moment after it is made: until the first refusal, and then until the first yes.
+for _ in $(seq 30); do make_node "$me" >/dev/null 2>&1 || break; kubectl delete node "$me" >/dev/null; sleep 1; done
+no "a build node while the list has none" "not one of the build nodes" make_node "$me"
+no "its label" "isn't on the walls' list" ./node label "$me"
+apply list
+warnings=$(kubectl get validatingadmissionpolicies -o json | jq -r '.items[] | .metadata.name as $n | .status.typeChecking.expressionWarnings // [] | .[] | "\($n) \(.fieldRef): \(.warning)"')
+if [[ -z $warnings ]]; then echo "ok      no policy has a warning of its types"; else bad "warnings of types: $warnings"; fi
+for _ in $(seq 30); do make_node "$me" >"$work/first" 2>&1 && break; sleep 1; done
+kubectl get node "$me" >/dev/null || { cat "$work/first"; exit 1; }
+
+echo "== the node itself"
+no "a node that isn't on the list" "not one of the build nodes" make_node build-001
+yes "a worker, which isn't a build node, as ever" make_node worker-009
+kubectl delete node worker-009 "$me" >/dev/null
+no "a node without its taint" "comes with its taint" make_node "$me" 'del(.spec.taints)'
+no "a node with another's hostname label" "its own name as its hostname label" make_node "$me" ".metadata.labels[\"kubernetes.io/hostname\"] = \"$main\""
+no "a node with a label to draw pods by" "no other than a kubelet's own" make_node "$me" '.metadata.labels["example/stores"] = "yes"'
+no "a node that says its pods are elsewhere" "which range of the cluster's" make_node "$me" '.spec.podCIDR = "10.0.0.0/8" | .spec.podCIDRs = ["10.0.0.0/8"]'
+yes "itself, as its kubelet does it" make_node "$me"
+nstat() { patch "/api/v1/nodes/$1/status" "$2"; }
+
+echo "== its label"
+kubectl -n kube-system create secret generic bootstrap-token-abcdef --type=bootstrap.kubernetes.io/token \
+    --from-literal=token-id=abcdef --from-literal=token-secret=0123456789abcdef >/dev/null
+no "while its join token is good" "a join token is still good: kubeadm token delete" ./node label "$me"
+# The one that `kubeadm init` made goes with it.
+kubectl -n kube-system delete secrets --field-selector type=bootstrap.kubernetes.io/token >/dev/null
+yes "once none is left" ./node label "$me"
+[[ $(kubectl get node "$me" -o json | jq -r --arg k "$role" '.metadata.labels[$k]') == builds ]] || bad "it has no label"
+yes "its own status, with the label that an admin gave" nstat "$me" '{"status": {"nodeInfo": {"kernelVersion": "6.12"}}}'
+no "another address" "the address of $me is" nstat "$me" '{"status": {"addresses": [{"type": "InternalIP", "address": "192.0.2.3"}]}}'
+no "an address of another kind" "the address of $me is" nstat "$me" "{\"status\": {\"addresses\": [{\"type\": \"ExternalIP\", \"address\": \"$address\"}]}}"
+no "another port of its kubelet" "at port 10250" nstat "$me" '{"status": {"daemonEndpoints": {"kubeletEndpoint": {"Port": 6443}}}}'
+no "another node's status" "is not allowed to modify node" nstat "$main" '{"status": {"nodeInfo": {"kernelVersion": "0"}}}'
+no "a label to draw pods by" "no other than a kubelet's own" b label node "$me" example/stores=yes
+no "another role" "is not allowed to modify labels" b label node "$me" --overwrite "$role=stores"
+no "its taint taken off" "is not allowed to modify taints" b taint node "$me" botforge/builds-
+no "its own Node deleted" "cannot delete resource" b delete node "$me"
+
+echo "== what runs where"
+for _ in $(seq 30); do ! kubectl -n builds get serviceaccount default >/dev/null 2>&1 || break; sleep 1; done
+pod() {  # NAME NAMESPACE [JQ]
+    jq -n --arg n "$1" --arg s "$2" --arg i "$image" --arg r "$role" '{apiVersion: "v1", kind: "Pod",
+        metadata: {name: $n, namespace: $s, labels: {owner: "one"}},
+        spec: {restartPolicy: "Never", automountServiceAccountToken: false, schedulerName: "nobody",
+            containers: [{name: "job", image: $i}]}}' | jq "${3:-.}"
+}
+make_pod() { pod "$@" | kubectl create --validate=false -f -; }
+# As the scheduler, by its own login. BIND is another's.
+bind() {  # POD NAMESPACE NODE
+    jq -n --arg p "$1" --arg n "$3" '{apiVersion: "v1", kind: "Binding", metadata: {name: $p}, target: {apiVersion: "v1", kind: "Node", name: $n}}' |
+        KUBECONFIG=${BIND:-/etc/kubernetes/scheduler.conf} kubectl create --raw "/api/v1/namespaces/$2/pods/$1/binding" -f -
+}
+yes "a job's pod" make_pod job builds
+yes "another namespace's" make_pod stray default
+no "that bound to a build node" "only jobs run on a build node" bind stray default "$me"
+no "one made with the node's name in it" "only jobs run on a build node" make_pod x default ".spec.nodeName = \"$me\""
+no "a job bound to another node" "a job runs on a build node" bind job builds "$main"
+no "a job made with another node's name in it" "a job runs on a build node" make_pod x builds ".spec.nodeName = \"$main\""
+no "a job bound to a build node that isn't on the list" "not one of the build nodes" bind job builds build-001
+yes "another namespace's pod bound to another node" bind stray default "$main"
+no "a job made with a build node's name in it" "only the scheduler puts a job on a build node" make_pod x builds ".spec.nodeName = \"$me\""
+BIND=$KUBECONFIG
+no "a job bound to a build node by the cluster's admin" "only the scheduler puts a job on a build node: not kubernetes-admin" bind job builds "$me"
+yes "another namespace's pod" make_pod stray-too default
+yes "that bound to another node by the admin, as ever" bind stray-too default "$main"
+BIND=
+yes "a job bound to a build node by the scheduler" bind job builds "$me"
+
+echo "== what its login can do with pods"
+pstat() { patch "/api/v1/namespaces/$1/pods/$2/status" "$3"; }
+yes "its job's status" pstat builds job "{\"status\": {\"phase\": \"Running\", \"hostIP\": \"$address\", \"hostIPs\": [{\"ip\": \"$address\"}], \"podIP\": \"198.51.100.7\", \"podIPs\": [{\"ip\": \"198.51.100.7\"}]}}"
+no "an address of another's for its job" "has an address of $jobs" pstat builds job '{"status": {"podIP": "10.244.0.9", "podIPs": [{"ip": "10.244.0.9"}]}}'
+no "another node's address for its job" "has an address of $jobs" pstat builds job '{"status": {"hostIP": "192.0.2.3", "hostIPs": [{"ip": "192.0.2.3"}]}}'
+no "a label for its job" "label" pstat builds job '{"metadata": {"labels": {"owner": "two"}}}'
+no "a pod of another node's" "$me" pstat default stray '{"status": {"phase": "Failed"}}'
+mirror() { pod mirror "$1" '.metadata.ownerReferences = [{apiVersion: "v1", kind: "Node", name: "build-000", uid: "'"$(kubectl get node "$me" -o 'jsonpath={.metadata.uid}')"'", controller: true}]
+    | .metadata.annotations = {"kubernetes.io/config.mirror": "x"} | .spec.nodeName = "build-000" | del(.spec.automountServiceAccountToken)' | send "$me"; }
+# Two walls refuse the first, and the API server gives the words of either.
+no "a pod of its own making, in another namespace" "no business with this: CREATE /pods
+only jobs run on a build node" mirror default
+no "a pod of its own making, in builds" "no business with this: CREATE /pods
+only the scheduler puts a job on a build node" mirror builds
+no "an eviction" "no business with this: CREATE /pods/eviction" b create --raw /api/v1/namespaces/builds/pods/job/eviction -f <(echo '{"apiVersion": "policy/v1", "kind": "Eviction", "metadata": {"name": "job"}}')
+
+echo "== the rest of what it may write, and may read"
+lease() { jq -n --arg n "$2" --arg s "$1" '{apiVersion: "coordination.k8s.io/v1", kind: "Lease", metadata: {name: $n, namespace: $s}, spec: {holderIdentity: $n, leaseDurationSeconds: 40}}' | send "$me"; }
+yes "its lease" lease kube-node-lease "$me"
+no "another's lease" "$main" lease kube-node-lease "$main"
+event() { jq -n --arg s "$1" --arg n "$me" '{apiVersion: "v1", kind: "Event", metadata: {generateName: "e-", namespace: $s}, involvedObject: {kind: "Node", name: $n, namespace: $s}, reason: "R", message: "m", type: "Normal"}' | send "$me"; }
+yes "an event of the node" event default
+yes "an event of a job" event builds
+no "an event where it has nothing" "nothing to say in kube-system" event kube-system
+csr() { jq -n --arg r "$(base64 -w0 "$work/$me.csr")" --arg s "$1" '{apiVersion: "certificates.k8s.io/v1", kind: "CertificateSigningRequest", metadata: {generateName: "t-"}, spec: {request: $r, signerName: $s, usages: ["digital signature", "client auth"]}}' | send "$me"; }
+yes "a renewal of its certificate" csr kubernetes.io/kube-apiserver-client-kubelet
+no "a certificate of another kind" "no certificate but a kubelet's" csr kubernetes.io/kube-apiserver-client
+no "all Secrets read" "forbidden" b get secrets -A
+no "all pods read" "forbidden" b get pods -A
+no "another node's pod read" "forbidden" b -n default get pod stray
+no "a role given" "forbidden" b create clusterrolebinding x --clusterrole=cluster-admin --user="system:node:$me"
+yes "its own job read" b -n builds get pod job
+yes "its job's end" b -n builds delete pod job --grace-period=0 --force --wait=false
+
+echo "== its share of the API server"
+got=$(b get --raw "/api/v1/nodes/$me" -v=8 2>&1 | grep -io 'x-kubernetes-pf-prioritylevel-uid: .*' | sed -n '1{s/.*: *//; s/[^0-9a-f-]//g; p}')
+if [[ -n $got && $got == "$(kubectl get prioritylevelconfiguration botforge-nodes -o 'jsonpath={.metadata.uid}')" ]]; then
+    echo "ok      its requests are of botforge-nodes"
+else bad "its requests aren't of botforge-nodes: '$got'"; fi
+
+echo "== taken off the list, with its certificate still good"
+apply none
+for _ in $(seq 30); do nstat "$me" '{"status": {"nodeInfo": {"kernelVersion": "1"}}}' >/dev/null 2>&1 || break; sleep 1; done
+no "its own status" "not one of the build nodes" nstat "$me" '{"status": {"nodeInfo": {"kernelVersion": "2"}}}'
+# The policy on bindings was applied in the same breath, and may hold a moment later: a pod for each try.
+for i in $(seq 30); do make_pod "try-$i" builds >/dev/null; bind "try-$i" builds "$me" >/dev/null 2>&1 || break; sleep 1; done
+make_pod late builds >/dev/null
+no "a job bound to it" "not one of the build nodes" bind late builds "$me"
+yes "a pod of another namespace, as ever" make_pod after default
+exit "$status"
